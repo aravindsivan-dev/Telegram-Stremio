@@ -26,6 +26,7 @@ ACTIVE_STREAMS: Dict[str, Dict] = {}
 RECENT_STREAMS = deque(maxlen=20)
 STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
+_MULTI_READ_AHEAD_CHUNKS = 16
 
 # Keep at most 64 MiB of recently fetched Direct chunks per process.
 _RECENT_CHUNKS = BoundedDict(64)
@@ -357,8 +358,8 @@ class ByteStreamer:
             scheduled_tasks = deque()
             next_to_schedule = 0
             max_parallel = max(1, parallelism)
-            # A small reorder buffer lets a free slot fetch past a slow chunk.
-            window_size = 2 * max_parallel if max_parallel > 1 else 1
+            # Keep free slots fetching while a slow chunk holds up ordered delivery.
+            window_size = _MULTI_READ_AHEAD_CHUNKS if max_parallel > 1 else 1
 
             def fill_window():
                 nonlocal next_to_schedule
