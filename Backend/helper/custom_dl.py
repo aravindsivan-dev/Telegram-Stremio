@@ -26,6 +26,7 @@ ACTIVE_STREAMS: Dict[str, Dict] = {}
 RECENT_STREAMS = deque(maxlen=20)
 STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
+_MULTI_READ_AHEAD_CHUNKS = 16
 
 # Keep at most 64 MiB of recently fetched Direct chunks per process.
 _RECENT_CHUNKS = BoundedDict(64)
@@ -210,6 +211,7 @@ class ByteStreamer:
         extra_clients: Optional[List] = None,
         rewind_scope: Optional[str] = None,
         title_task: Optional[asyncio.Task[None]] = None,
+        report_playback: bool = True,
     ):
         if not stream_id:
             stream_id = secrets.token_hex(8)
@@ -356,8 +358,8 @@ class ByteStreamer:
             scheduled_tasks = deque()
             next_to_schedule = 0
             max_parallel = max(1, parallelism)
-            # A small reorder buffer lets a free slot fetch past a slow chunk.
-            window_size = 2 * max_parallel if max_parallel > 1 else 1
+            # Keep free slots fetching while a slow chunk holds up ordered delivery.
+            window_size = _MULTI_READ_AHEAD_CHUNKS if max_parallel > 1 else 1
 
             def fill_window():
                 nonlocal next_to_schedule
@@ -405,7 +407,8 @@ class ByteStreamer:
 
         async def consumer_generator():
             stream_entry["last_ts"] = time.time()
-            ACTIVE_STREAMS[stream_id] = stream_entry
+            if report_playback:
+                ACTIVE_STREAMS[stream_id] = stream_entry
             work_loads[client_index] += 1
             producer_task = asyncio.create_task(producer())
             current_part_idx = 1
@@ -502,38 +505,39 @@ class ByteStreamer:
                         pass
 
                 try:
-                    end_ts = time.time()
-                    total_bytes = stream_entry.get("total_bytes", 0)
-                    start_ts = stream_entry.get("start_ts") or end_ts
-                    duration = end_ts - start_ts if end_ts > start_ts else 0.0
-                    avg_mbps = (total_bytes / (1024 * 1024)) / (duration if duration > 0 else 1e-6)
+                    if report_playback:
+                        end_ts = time.time()
+                        total_bytes = stream_entry.get("total_bytes", 0)
+                        start_ts = stream_entry.get("start_ts") or end_ts
+                        duration = end_ts - start_ts if end_ts > start_ts else 0.0
+                        avg_mbps = (total_bytes / (1024 * 1024)) / (duration if duration > 0 else 1e-6)
 
-                    stream_entry.update({
-                        "end_ts": end_ts,
-                        "duration": duration,
-                        "avg_mbps": avg_mbps,
-                        "status": "finished" if stream_entry.get("status") == "active" else stream_entry.get("status", "finished"),
-                        "parallelism": parallelism,
-                        "chunk_size": chunk_size,
-                    })
+                        stream_entry.update({
+                            "end_ts": end_ts,
+                            "duration": duration,
+                            "avg_mbps": avg_mbps,
+                            "status": "finished" if stream_entry.get("status") == "active" else stream_entry.get("status", "finished"),
+                            "parallelism": parallelism,
+                            "chunk_size": chunk_size,
+                        })
 
-                    prev = client_avg_mbps.get(client_index, 0.0)
-                    if prev == 0.0:
-                        client_avg_mbps[client_index] = avg_mbps
-                    else:
-                        client_avg_mbps[client_index] = 0.5 * prev + 0.5 * avg_mbps
+                        prev = client_avg_mbps.get(client_index, 0.0)
+                        if prev == 0.0:
+                            client_avg_mbps[client_index] = avg_mbps
+                        else:
+                            client_avg_mbps[client_index] = 0.5 * prev + 0.5 * avg_mbps
 
-                    asyncio.create_task(_persist_stream_stats(stream_entry, title_task))
+                        asyncio.create_task(_persist_stream_stats(stream_entry, title_task))
 
-                    async def delayed_pop():
-                        await asyncio.sleep(3)
-                        try:
-                            if stream_id in ACTIVE_STREAMS:
-                                RECENT_STREAMS.appendleft(ACTIVE_STREAMS.pop(stream_id))
-                        except Exception:
-                            pass
+                        async def delayed_pop():
+                            await asyncio.sleep(3)
+                            try:
+                                if stream_id in ACTIVE_STREAMS:
+                                    RECENT_STREAMS.appendleft(ACTIVE_STREAMS.pop(stream_id))
+                            except Exception:
+                                pass
 
-                    asyncio.create_task(delayed_pop())
+                        asyncio.create_task(delayed_pop())
                 finally:
                     if stream_entry.pop("load_held", False):
                         work_loads[client_index] = max(0, work_loads.get(client_index, 0) - 1)
