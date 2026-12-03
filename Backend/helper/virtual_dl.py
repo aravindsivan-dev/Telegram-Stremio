@@ -1,4 +1,5 @@
-import math
+import asyncio
+from contextlib import aclosing
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import Request
@@ -13,13 +14,36 @@ async def resolve_virtual_parts(
     streamer: ByteStreamer,
     prefix_100: bool = True,
 ) -> Tuple[List[Dict], int]:
+    references = [(int(part["chat_id"]), int(part["msg_id"])) for part in parts_payload]
+    if prefix_100:
+        references = [(int(f"-100{chat_id}") if chat_id > 0 else chat_id, msg_id) for chat_id, msg_id in references]
+
+    # A cold split request needs every part's size. Overlap two lookups without
+    # making the number of parallel Telegram calls depend on the archive size.
+    unique = list(dict.fromkeys(references))
+    properties = {}
+    for start in range(0, len(unique), 2):
+        batch = unique[start:start + 2]
+        if len(batch) == 1:
+            chat_id, msg_id = batch[0]
+            properties[batch[0]] = await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
+            continue
+        tasks = [
+            asyncio.create_task(streamer.get_file_properties(chat_id=chat_id, message_id=msg_id))
+            for chat_id, msg_id in batch
+        ]
+        try:
+            properties.update(zip(batch, await asyncio.gather(*tasks)))
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
     parts: List[Dict] = []
     cum = 0
-    for idx, p in enumerate(parts_payload):
-        raw_chat = int(p["chat_id"])
-        chat_id = int(f"-100{raw_chat}") if prefix_100 and raw_chat > 0 else raw_chat
-        msg_id = int(p["msg_id"])
-        file_id = await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
+    for idx, (chat_id, msg_id) in enumerate(references):
+        file_id = properties[(chat_id, msg_id)]
         size = file_id.file_size
         parts.append({
             "index": idx,
@@ -51,6 +75,8 @@ async def virtual_stream_generator(
     stream_id: str,
     parallelism: int,
     prefetch_count: int,
+    rewind_scope: Optional[str] = None,
+    title_task: Optional[asyncio.Task[None]] = None,
 ):
     pos = start
     for part in parts:
@@ -67,7 +93,7 @@ async def virtual_stream_generator(
         offset = local_start - (local_start % chunk_size)
         first_part_cut = local_start - offset
         last_part_cut = (local_end % chunk_size) + 1
-        part_count = math.ceil(local_end / chunk_size) - math.floor(offset / chunk_size)
+        part_count = (local_end - offset) // chunk_size + 1
 
         body_gen = await streamer.prefetch_stream(
             file_id=part["file_id"],
@@ -84,10 +110,17 @@ async def virtual_stream_generator(
             request=request,
             chat_id=part["chat_id"],
             message_id=part["msg_id"],
+            rewind_scope=rewind_scope,
+            title_task=title_task,
         )
 
-        async for chunk in body_gen:
-            yield chunk
+        remaining = local_end - local_start + 1
+        async with aclosing(body_gen):
+            async for chunk in body_gen:
+                remaining -= len(chunk)
+                yield chunk
+        if remaining:
+            return
 
         #----- Stop fetching further parts if the client has disconnected
         if request is not None:

@@ -3,9 +3,10 @@ import random
 import re
 import secrets
 import time
-import traceback
 from collections import deque
-from typing import Dict, List, Optional, Tuple, Union
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from fastapi import Request
 from pyrogram import Client, raw
@@ -16,6 +17,7 @@ from pyrogram.session import Auth, Session
 from Backend import db
 from Backend.helper.exceptions import FileNotFound
 from Backend.helper.pyro import get_file_ids
+from Backend.helper.stream_container import split_video_content_type
 from Backend.logger import LOGGER
 from Backend.helper.bounded import BoundedDict
 from Backend.pyrofork.bot import client_avg_mbps, client_dc_map, client_failures, multi_clients, work_loads
@@ -24,6 +26,29 @@ ACTIVE_STREAMS: Dict[str, Dict] = {}
 RECENT_STREAMS = deque(maxlen=20)
 STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
+
+# Keep at most 64 MiB of recently fetched Direct chunks per process.
+_RECENT_CHUNKS = BoundedDict(64)
+_RECENT_CHUNK_TTL = 45
+_SPLIT_TYPES = BoundedDict(128)
+_CONTAINER_PROBE_BYTES = 4096
+_CONTAINER_PROBE_TIMEOUT = 1.0
+
+
+@dataclass
+class _PendingPageRead:
+    task: asyncio.Task[bytes | None]
+    readers: int = 0
+
+
+def _media_identity(file_id: FileId) -> tuple[int, int, int]:
+    return file_id.dc_id, file_id.media_id, file_id.file_size
+
+
+async def _persist_stream_stats(entry: dict, title_task: Optional[asyncio.Task[None]]) -> None:
+    if title_task is not None:
+        await asyncio.shield(title_task)
+    await db.log_stream_stats(entry)
 
 
 async def _cleanup_stale_streams():
@@ -73,6 +98,7 @@ class ByteStreamer:
         self.client_index = client_index
         self._file_id_cache = BoundedDict(2000)
         self._session_lock = asyncio.Lock()
+        self._pending_page_reads: dict[tuple, _PendingPageRead] = {}
         if client_index >= 0:
             ByteStreamer._instances[client_index] = self
         asyncio.create_task(self._clean_cache())
@@ -124,6 +150,46 @@ class ByteStreamer:
             self._file_id_cache[cache_key] = file_id
         return self._file_id_cache[cache_key]
 
+    async def _share_page_read(self, key: tuple, download: Callable[[], Coroutine[Any, Any, bytes | None]]) -> bytes | None:
+        pending = self._pending_page_reads.get(key)
+        if pending is None:
+            pending = _PendingPageRead(asyncio.create_task(download()))
+            self._pending_page_reads[key] = pending
+        pending.readers += 1
+        try:
+            return await asyncio.shield(pending.task)
+        finally:
+            pending.readers -= 1
+            if pending.readers == 0:
+                self._pending_page_reads.pop(key, None)
+                if not pending.task.done():
+                    pending.task.cancel()
+                    await asyncio.gather(pending.task, return_exceptions=True)
+
+    async def get_split_video_type(self, file_id: FileId) -> str | None:
+        key = _media_identity(file_id)
+        if key in _SPLIT_TYPES:
+            return _SPLIT_TYPES[key]
+
+        async def read_header() -> bytes | None:
+            try:
+                session = await self._get_media_session(file_id)
+                location = await self._get_location(file_id)
+                response = await asyncio.wait_for(session.send(raw.functions.upload.GetFile(
+                    location=location, offset=0, limit=_CONTAINER_PROBE_BYTES,
+                )), timeout=_CONTAINER_PROBE_TIMEOUT)
+            except Exception:
+                # Stream normally if Telegram cannot answer the optional probe.
+                return None
+            prefix = getattr(response, "bytes", None)
+            if isinstance(prefix, bytes) and prefix and len(prefix) == min(_CONTAINER_PROBE_BYTES, file_id.file_size):
+                _SPLIT_TYPES[key] = split_video_content_type(prefix)
+                return prefix
+            return None
+
+        await self._share_page_read(("split-type", *key), read_header)
+        return _SPLIT_TYPES.get(key)
+
     #----- Build a prefetching, range-aware streaming generator for a file
     async def prefetch_stream(
         self,
@@ -142,12 +208,14 @@ class ByteStreamer:
         chat_id: Optional[int] = None,
         message_id: Optional[int] = None,
         extra_clients: Optional[List] = None,
+        rewind_scope: Optional[str] = None,
+        title_task: Optional[asyncio.Task[None]] = None,
     ):
         if not stream_id:
             stream_id = secrets.token_hex(8)
 
         now = time.time()
-        registry_entry = {
+        stream_entry = {
             "stream_id": stream_id,
             "msg_id": getattr(file_id, "local_id", None) or None,
             "chat_id": getattr(file_id, "chat_id", None),
@@ -167,66 +235,94 @@ class ByteStreamer:
             "load_held": True,
         }
 
-        ACTIVE_STREAMS[stream_id] = registry_entry
-        stream_entry = registry_entry
-        work_loads[client_index] += 1
-
         queue_maxsize = max(1, prefetch)
         q: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
         stop_event = asyncio.Event()
 
+        media_identity = _media_identity(file_id)
         media_session = await self._get_media_session(file_id)
         location_box: List[object] = [await self._get_location(file_id)]
-        async def _make_refresh_fn(loc_b, streamer_ref, file_id_ref):
-            async def _refresh() -> bool:
-                if not chat_id or not message_id:
-                    return False
+
+        async def refresh_location(loc_box, streamer) -> bool:
+            if chat_id is not None and message_id is not None:
                 try:
                     cache_key = (int(chat_id), int(message_id))
-                    streamer_ref._file_id_cache.pop(cache_key, None)
-                    fresh = await get_file_ids(streamer_ref.client, chat_id, message_id)
+                    streamer._file_id_cache.pop(cache_key, None)
+                    fresh = await get_file_ids(streamer.client, chat_id, message_id)
                     if fresh:
-                        streamer_ref._file_id_cache[cache_key] = fresh
-                        loc_b[0] = await ByteStreamer._get_location(fresh)
-                        return True
+                        streamer._file_id_cache[cache_key] = fresh
+                        if _media_identity(fresh) != media_identity:
+                            LOGGER.warning("Telegram media changed during stream %s", stream_id)
+                            return False
+                        loc_box[0] = await ByteStreamer._get_location(fresh)
                 except Exception as exc:
                     LOGGER.warning("Location refresh failed for chat=%s msg_id=%s: %s", chat_id, message_id, exc)
-                return False
-            return _refresh
+            return True
 
-        primary_refresh = await _make_refresh_fn(location_box, self, file_id)
-        session_pool = [(client_index, media_session, location_box, primary_refresh)]
+        session_pool = [(client_index, media_session, location_box, self)]
 
         if extra_clients:
             for ec_idx, ec_streamer, ec_file_id in extra_clients:
                 try:
+                    if _media_identity(ec_file_id) != media_identity:
+                        continue
                     ec_session = await ec_streamer._get_media_session(ec_file_id)
                     ec_loc_box = [await ByteStreamer._get_location(ec_file_id)]
-                    ec_refresh = await _make_refresh_fn(ec_loc_box, ec_streamer, ec_file_id)
-                    session_pool.append((ec_idx, ec_session, ec_loc_box, ec_refresh))
+                    session_pool.append((ec_idx, ec_session, ec_loc_box, ec_streamer))
                 except Exception as e:
                     LOGGER.warning("Skipping extra client %s (session setup failed): %s", ec_idx, e)
 
+        cache_identity = None
+        if rewind_scope and chat_id is not None and message_id is not None and chunk_size == self.CHUNK_SIZE:
+            cache_identity = (rewind_scope, chat_id, message_id, *media_identity)
+
         async def fetch_chunk_with_retries(seq_idx: int, off: int) -> Tuple[int, Optional[bytes]]:
+            cache_key = (*cache_identity, off) if cache_identity is not None else None
+            if cache_key is not None:
+                cached = _RECENT_CHUNKS.pop(cache_key, None)
+                if cached and cached[0] > time.monotonic():
+                    _RECENT_CHUNKS[cache_key] = cached
+                    return seq_idx, cached[1]
+
+            if cache_key is not None and part_count == 1 and len(session_pool) == 1:
+                # A probe can outlive the request that started it when another
+                # request for the same token, media page, and session joins.
+                key = (*cache_key, id(media_session))
+                return seq_idx, await self._share_page_read(
+                    key, lambda: download_chunk(seq_idx, off, cache_key, shared=True),
+                )
+            return seq_idx, await download_chunk(seq_idx, off, cache_key)
+
+        async def download_chunk(seq_idx: int, off: int, cache_key: tuple | None, shared: bool = False) -> bytes | None:
             tries = 0
             flood_tries = 0
-            while tries < 3 and flood_tries < 5 and not stop_event.is_set():
-                c_idx, c_session, c_loc_box, c_refresh = session_pool[(seq_idx + tries) % len(session_pool)]
+            expected = min(chunk_size, file_id.file_size - off)
+            while tries < 3 and flood_tries < 5 and (shared or not stop_event.is_set()):
+                c_idx, c_session, c_loc_box, c_streamer = session_pool[(seq_idx + tries) % len(session_pool)]
                 try:
+                    location = c_loc_box[0]
                     r = await asyncio.wait_for(
                         c_session.send(
                             raw.functions.upload.GetFile(
-                                location=c_loc_box[0], offset=off, limit=chunk_size
+                                location=location, offset=off, limit=chunk_size
                             )
                         ),
                         timeout=15.0,
                     )
                     chunk_bytes = getattr(r, "bytes", None) if r else None
+                    actual = len(chunk_bytes) if chunk_bytes is not None else 0
 
-                    if chunk_bytes == b"":
-                        return seq_idx, None
+                    if chunk_bytes is None or actual != expected:
+                        LOGGER.warning(
+                            "Unexpected Telegram chunk length at offset %s: expected %s, received %s",
+                            off, expected, actual,
+                        )
+                        raise OSError("Unexpected Telegram chunk length")
 
-                    return seq_idx, chunk_bytes
+                    if cache_key is not None and location.id == file_id.media_id:
+                        _RECENT_CHUNKS[cache_key] = (time.monotonic() + _RECENT_CHUNK_TTL, chunk_bytes)
+
+                    return chunk_bytes
 
                 except asyncio.TimeoutError:
                     tries += 1
@@ -237,7 +333,8 @@ class ByteStreamer:
                     err_str = str(e)
 
                     if "FILE_REFERENCE" in err_str or "file_reference" in err_str.lower():
-                        await c_refresh()
+                        if not await refresh_location(c_loc_box, c_streamer):
+                            return None
 
                     flood_m = re.search(r'wait of (\d+) second', err_str, re.IGNORECASE)
                     if flood_m:
@@ -250,107 +347,63 @@ class ByteStreamer:
                         tries += 1
                         backoff = min(0.5 * (2 ** (tries - 1)), 10.0)
                         await asyncio.sleep(backoff)
-            return seq_idx, None
+            return None
 
         async def producer():
-            scheduled_tasks = {}
-            try:
-                if part_count <= 0:
-                    await q.put((None, None))
-                    return
+            scheduled_tasks = deque()
+            next_to_schedule = 0
+            max_parallel = max(1, parallelism)
+            # A small reorder buffer lets a free slot fetch past a slow chunk.
+            window_size = 2 * max_parallel if max_parallel > 1 else 1
 
-                next_to_schedule = 0
-                results_buffer = {}
-                next_to_put = 0
-                max_parallel = max(1, parallelism)
-
-                initial = min(part_count, max_parallel)
-                for i in range(initial):
-                    seq = next_to_schedule
-                    off = offset + seq * chunk_size
-                    task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
-                    scheduled_tasks[seq] = task
+            def fill_window():
+                nonlocal next_to_schedule
+                in_flight = {task for task in scheduled_tasks if not task.done()}
+                while (
+                    len(in_flight) < max_parallel
+                    and len(scheduled_tasks) < window_size
+                    and next_to_schedule < part_count
+                ):
+                    off = offset + next_to_schedule * chunk_size
+                    task = asyncio.create_task(fetch_chunk_with_retries(next_to_schedule, off))
+                    scheduled_tasks.append(task)
+                    in_flight.add(task)
                     next_to_schedule += 1
+                return in_flight
 
-                while next_to_put < part_count:
-                    if stop_event.is_set():
+            try:
+                in_flight = fill_window()
+                while scheduled_tasks and not stop_event.is_set():
+                    next_task = scheduled_tasks[0]
+                    if not next_task.done() and len(scheduled_tasks) < window_size and next_to_schedule < part_count:
+                        await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+                        if not next_task.done():
+                            in_flight = fill_window()
+                            continue
+
+                    seq_idx, chunk_bytes = await next_task
+                    scheduled_tasks.popleft()
+                    if chunk_bytes is None:
+                        stream_entry["status"] = "error"
                         break
-
-                    if not scheduled_tasks:
-                        seq = next_to_schedule
-                        off = offset + seq * chunk_size
-                        task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
-                        scheduled_tasks[seq] = task
-                        next_to_schedule += 1
-
-                    done, _ = await asyncio.wait(scheduled_tasks.values(), return_when=asyncio.FIRST_COMPLETED)
-
-                    for completed in done:
-                        try:
-                            completed_seq = None
-                            for k, t in list(scheduled_tasks.items()):
-                                if t is completed:
-                                    completed_seq = k
-                                    break
-
-                            if completed_seq is None:
-                                continue
-
-                            seq_idx, chunk_bytes = completed.result()
-                            scheduled_tasks.pop(completed_seq, None)
-
-                            if chunk_bytes is None:
-                                await q.put((None, None))
-                                return
-
-                            results_buffer[seq_idx] = chunk_bytes
-
-                            if next_to_schedule < part_count:
-                                seq = next_to_schedule
-                                off = offset + seq * chunk_size
-                                task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
-                                scheduled_tasks[seq] = task
-                                next_to_schedule += 1
-
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as e:
-                            LOGGER.exception("Error processing completed fetch task: %s%s", e, traceback.format_exc())
-                            await q.put((None, None))
-                            return
-
-                    while next_to_put in results_buffer:
-                        chunk_bytes = results_buffer.pop(next_to_put)
-                        await q.put((offset + next_to_put * chunk_size, chunk_bytes))
-                        next_to_put += 1
-
-                await q.put((None, None))
-
-            except asyncio.CancelledError:
-                try:
-                    await q.put((None, None))
-                except Exception:
-                    pass
-                raise
+                    in_flight = fill_window()
+                    await q.put((offset + seq_idx * chunk_size, chunk_bytes))
             except Exception as e:
+                stream_entry["status"] = "error"
                 LOGGER.exception("Producer unexpected error for stream %s: %s", stream_id, e)
-                try:
-                    await q.put((None, None))
-                except Exception:
-                    pass
             finally:
                 stop_event.set()
+                for task in scheduled_tasks:
+                    task.cancel()
                 if scheduled_tasks:
-                    for t in scheduled_tasks.values():
-                        if not t.done():
-                            t.cancel()
-                    try:
-                        await asyncio.gather(*scheduled_tasks.values(), return_exceptions=True)
-                    except Exception:
-                        pass
-                    scheduled_tasks.clear()
+                    await asyncio.gather(*scheduled_tasks, return_exceptions=True)
+
+            await q.put((None, None))
 
         async def consumer_generator():
+            stream_entry["last_ts"] = time.time()
+            ACTIVE_STREAMS[stream_id] = stream_entry
+            work_loads[client_index] += 1
             producer_task = asyncio.create_task(producer())
             current_part_idx = 1
             _disconnect_check_counter = 0
@@ -431,17 +484,11 @@ class ByteStreamer:
                     current_part_idx += 1
 
             except asyncio.CancelledError:
-                stop_event.set()
-                if not producer_task.done():
-                    producer_task.cancel()
                 stream_entry["status"] = "cancelled"
                 raise
             except Exception as e:
                 LOGGER.exception("Consumer error for stream %s: %s", stream_id, e)
-                stop_event.set()
                 stream_entry["status"] = "error"
-                if not producer_task.done():
-                    producer_task.cancel()
             finally:
                 stop_event.set()
                 if not producer_task.done():
@@ -473,7 +520,7 @@ class ByteStreamer:
                     else:
                         client_avg_mbps[client_index] = 0.5 * prev + 0.5 * avg_mbps
 
-                    asyncio.create_task(db.log_stream_stats(stream_entry))
+                    asyncio.create_task(_persist_stream_stats(stream_entry, title_task))
 
                     async def delayed_pop():
                         await asyncio.sleep(3)

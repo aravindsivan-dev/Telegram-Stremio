@@ -14,6 +14,7 @@ from fastapi.responses import Response as PlainResponse
 from fastapi.responses import StreamingResponse
 
 from Backend import db
+from Backend.fastapi.security.credentials import require_auth
 from Backend.fastapi.security.tokens import verify_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.analytics import client_ip_from, record_stream_start
@@ -44,6 +45,8 @@ _pool: ContextVar = ContextVar("pool", default=None)
 
 _title_cache = BoundedDict(2000)
 _TITLE_CACHE_TTL = 300
+_zip_entry_cache = BoundedDict(128)
+_ZIP_ENTRY_CACHE_TTL = 300
 
 
 #----- Recursively convert non-JSON-native containers to serializable forms
@@ -159,17 +162,34 @@ async def _db_client(fetch):
     return index, streamer, await fetch(streamer)
 
 
-#----- Resolve a stream title from the TTL cache, DB, or the decoded URL name
-async def _lookup_title(stream_id_hash: str, decoded_name: str):
+async def _lookup_title(stream_id_hash: str | None, fallback: str) -> str:
     if not stream_id_hash:
-        return decoded_name
-    now = time.time()
+        return fallback
     cached = _title_cache.get(stream_id_hash)
-    if cached and now < cached[1]:
-        return cached[0] or decoded_name
-    db_title = await db.get_title_by_stream_id(stream_id_hash)
-    _title_cache[stream_id_hash] = (db_title, now + _TITLE_CACHE_TTL)
-    return db_title or decoded_name
+    if cached and time.monotonic() < cached[1]:
+        return cached[0] or fallback
+    title = await db.get_title_by_stream_id(stream_id_hash)
+    _title_cache[stream_id_hash] = (title, time.monotonic() + _TITLE_CACHE_TTL)
+    return title or fallback
+
+
+#----- Enrich playback analytics without holding up the response body
+def _stream_title_task(stream_id_hash: str | None, meta: dict) -> asyncio.Task[None] | None:
+    if not stream_id_hash:
+        return None
+    cached = _title_cache.get(stream_id_hash)
+    if cached and time.monotonic() < cached[1]:
+        if cached[0]:
+            meta["title"] = cached[0]
+        return None
+
+    async def enrich():
+        try:
+            meta["title"] = await _lookup_title(stream_id_hash, meta["title"])
+        except Exception as exc:
+            LOGGER.warning("Stream title lookup failed (%s)", type(exc).__name__)
+
+    return asyncio.create_task(enrich())
 
 
 #----- Derive a display file name and mime type from file properties
@@ -178,6 +198,13 @@ def _resolve_filename_mime(file_id):
     mime_type = file_id.mime_type or mimetypes.guess_type(file_name)[0] or "application/octet-stream"
     if "." not in file_name and "/" in mime_type:
         file_name = f"{file_name}.{mime_type.split('/')[1]}"
+    return file_name, mime_type
+
+
+async def _resolve_split_filename_mime(streamer: ByteStreamer, file_id):
+    file_name, mime_type = _resolve_filename_mime(file_id)
+    if mime_type in {"application/zip", "application/x-zip-compressed", "application/octet-stream"}:
+        mime_type = await streamer.get_split_video_type(file_id) or mime_type
     return file_name, mime_type
 
 
@@ -361,15 +388,16 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
     offset = start - (start % chunk_size)
     first_part_cut = start - offset
     last_part_cut = (end % chunk_size) + 1
-    part_count = math.ceil(end / chunk_size) - math.floor(offset / chunk_size)
+    part_count = (end - offset) // chunk_size + 1
+    file_name, mime_type = _resolve_filename_mime(file_id)
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
-    final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(file_id)
     meta = {
-        "request_path": str(request.url.path),
-        "client_host": request.client.host if request.client else None,
-        "title": final_title or file_name,
+        "title": decoded_name or file_name,
         "file_name": file_name,
         "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
         "token": token,
@@ -394,6 +422,7 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
         results = await asyncio.gather(*[_get_extra_file_id(i) for i in other_indices[:parallelism - 1]])
         extra_clients_for_stream = [r for r in results if r is not None]
 
+    title_task = _stream_title_task(stream_id_hash, meta)
     body_gen = await streamer.prefetch_stream(
         file_id=file_id,
         client_index=index,
@@ -410,14 +439,11 @@ async def media_streamer(request: Request, chat_id: int, msg_id: int, token: str
         chat_id=chat_id,
         message_id=msg_id,
         extra_clients=extra_clients_for_stream,
+        rewind_scope=token,
+        title_task=title_task,
     )
 
     asyncio.create_task(track_usage(stream_id, token, token_data))
-
-    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
 
@@ -431,15 +457,15 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
     chunk_size = 1024 * 1024
+    file_name, mime_type = await _resolve_split_filename_mime(streamer, parts[0]["file_id"])
+    common_headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=common_headers)
+
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
-    final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
-
     meta = {
-        "request_path": str(request.url.path),
-        "client_host": request.client.host if request.client else None,
-        "title": final_title or file_name,
+        "title": decoded_name or file_name,
         "file_name": file_name,
         "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
         "token": token,
@@ -450,15 +476,11 @@ async def virtual_media_streamer(request: Request, parts_payload: list, token: s
 
     asyncio.create_task(track_usage(stream_id, token, token_data))
 
-    common_headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=common_headers)
-
     body_gen = virtual_stream_generator(
         parts=parts, start=start, end=end, chunk_size=chunk_size,
         streamer=streamer, client_index=index, request=request, meta=meta,
-        stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
+        stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count, rewind_scope=token,
+        title_task=_stream_title_task(stream_id_hash, meta),
     )
     return StreamingResponse(body_gen, headers=common_headers, status_code=status, media_type=mime_type)
 
@@ -497,13 +519,11 @@ async def global_media_streamer(request: Request, chat_id: int, msg_id: int, tok
     offset = start - (start % chunk_size)
     first_part_cut = start - offset
     last_part_cut = (end % chunk_size) + 1
-    part_count = math.ceil(end / chunk_size) - math.floor(offset / chunk_size)
+    part_count = (end - offset) // chunk_size + 1
     stream_id = secrets.token_hex(8)
 
     file_name, mime_type = _resolve_filename_mime(file_id)
     meta = {
-        "request_path": str(request.url.path),
-        "client_host": request.client.host if request.client else None,
         "title": file_name or "global-stream",
         "file_name": file_name,
         "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
@@ -511,13 +531,12 @@ async def global_media_streamer(request: Request, chat_id: int, msg_id: int, tok
         "global_search": True,
     }
 
-    asyncio.create_task(track_usage(stream_id, token, token_data))
-
     headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
 
     if request.method == "HEAD":
         return PlainResponse(status_code=status, headers=headers)
 
+    asyncio.create_task(track_usage(stream_id, token, token_data))
     body_gen = await streamer.prefetch_stream(
         file_id=file_id,
         client_index=USERBOT_CLIENT_INDEX,
@@ -550,16 +569,15 @@ async def global_virtual_media_streamer(request: Request, parts_payload: list, t
     range_header = request.headers.get("Range", "")
     start, end = parse_range_header(range_header, file_size)
     req_length = end - start + 1
-    chunk_size = 1024 * 1024
+    file_name, mime_type = await _resolve_split_filename_mime(streamer, parts[0]["file_id"])
+    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
+
     stream_id = secrets.token_hex(8)
     decoded_name = unquote(request.path_params.get("name", ""))
-    final_title = await _lookup_title(stream_id_hash, decoded_name)
-    file_name, mime_type = _resolve_filename_mime(parts[0]["file_id"])
-
     meta = {
-        "request_path": str(request.url.path),
-        "client_host": request.client.host if request.client else None,
-        "title": final_title or file_name,
+        "title": decoded_name or file_name,
         "file_name": file_name,
         "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
         "token": token,
@@ -569,15 +587,11 @@ async def global_virtual_media_streamer(request: Request, parts_payload: list, t
 
     asyncio.create_task(track_usage(stream_id, token, token_data))
 
-    headers, status = _build_stream_headers(mime_type, file_name, req_length, range_header, start, end, file_size)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
-
     body_gen = virtual_stream_generator(
-        parts=parts, start=start, end=end, chunk_size=chunk_size,
+        parts=parts, start=start, end=end, chunk_size=1024 * 1024,
         streamer=streamer, client_index=USERBOT_CLIENT_INDEX, request=request, meta=meta,
         stream_id=stream_id, parallelism=1, prefetch_count=1,
+        title_task=_stream_title_task(stream_id_hash, meta),
     )
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
@@ -604,7 +618,7 @@ async def _read_virtual_range(parts, start, length, streamer, request, client_in
 #----- Stream a split ZIP archive (.zip.001/.002 ...) as its inner video, with seeking.
 #----- Only STORED (uncompressed) archives are seekable; the inner file bytes are served
 #----- directly at their offset inside the concatenated zip (no stream-unzip needed).
-async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, prefix_100, parallelism, prefetch_count):
+async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, prefix_100, parallelism, prefetch_count, rewind_scope=None):
     if streamer is None:
         raise HTTPException(status_code=503, detail="ZIP streaming is unavailable (no client/session)")
 
@@ -615,7 +629,22 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     async def _read(off, length):
         return await _read_virtual_range(parts, off, length, streamer, request, client_index, parallelism, prefetch_count)
 
-    entry = await resolve_zip_entry(_read, zip_size)
+    cache_key = None
+    entry = None
+    if prefix_100:
+        media_identity = tuple(
+            (part["chat_id"], part["msg_id"], part["file_id"].dc_id, part["file_id"].media_id, part["size"])
+            for part in parts
+        )
+        cache_key = (token, media_identity)
+        cached = _zip_entry_cache.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            entry = cached[1]
+        else:
+            _zip_entry_cache.pop(cache_key, None)
+
+    if entry is None:
+        entry = await resolve_zip_entry(_read, zip_size)
     if not entry:
         raise HTTPException(status_code=415, detail="Unreadable or incomplete split archive")
     if entry["method"] != 0:
@@ -628,6 +657,8 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     data_offset = entry["data_offset"]
     if inner_size <= 0 or data_offset + inner_size > zip_size:
         raise HTTPException(status_code=415, detail="Split archive has an unexpected layout")
+    if cache_key is not None and cache_key not in _zip_entry_cache:
+        _zip_entry_cache[cache_key] = (time.monotonic() + _ZIP_ENTRY_CACHE_TTL, entry)
 
     range_header = request.headers.get("Range", "")
     start, end = parse_range_header(range_header, inner_size)
@@ -635,11 +666,12 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     stream_id = secrets.token_hex(8)
     inner_name = (entry.get("name") or "").split("/")[-1] or unquote(request.path_params.get("name", "")) or "video.mkv"
     mime_type = mimetypes.guess_type(inner_name)[0] or "video/x-matroska"
+    headers, status = _build_stream_headers(mime_type, inner_name, req_length, range_header, start, end, inner_size)
+    if request.method == "HEAD":
+        return PlainResponse(status_code=status, headers=headers)
 
     meta = {
-        "request_path": str(request.url.path),
-        "client_host": request.client.host if request.client else None,
-        "title": (await _lookup_title(stream_id_hash, inner_name)) or inner_name,
+        "title": inner_name,
         "file_name": inner_name,
         "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
         "token": token,
@@ -647,14 +679,11 @@ async def _zip_media_streamer(request, parts_payload, token, token_data, stream_
     }
     asyncio.create_task(track_usage(stream_id, token, token_data))
 
-    headers, status = _build_stream_headers(mime_type, inner_name, req_length, range_header, start, end, inner_size)
-    if request.method == "HEAD":
-        return PlainResponse(status_code=status, headers=headers)
-
     body_gen = virtual_stream_generator(
         parts=parts, start=data_offset + start, end=data_offset + end, chunk_size=1024 * 1024,
         streamer=streamer, client_index=client_index, request=request, meta=meta,
-        stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
+        stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count, rewind_scope=rewind_scope,
+        title_task=_stream_title_task(stream_id_hash, meta),
     )
     return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
 
@@ -673,39 +702,13 @@ async def db_zip_media_streamer(request: Request, parts_payload: list, token: st
     parallelism, prefetch_count = _prefetch_for(index)
     return await _zip_media_streamer(
         request, parts_payload, token, token_data, stream_id_hash,
-        streamer, index, True, parallelism, prefetch_count,
+        streamer, index, True, parallelism, prefetch_count, rewind_scope=token,
     )
 
 
-#----- Live and recent stream telemetry, pruning stale active entries
-@router.get("/stream/stats")
+#----- Live and recent stream telemetry
+@router.get("/stream/stats", dependencies=[Depends(require_auth)])
 async def get_stream_stats():
-    now = time.time()
-    PRUNE_SECONDS = 3
-    INACTIVE_TIMEOUT = 15
-    for sid, info in list(ACTIVE_STREAMS.items()):
-        status = info.get("status", "active")
-        current_bytes = info.get("total_bytes", 0)
-        if "last_bytes" not in info:
-            info["last_bytes"] = current_bytes
-            info["last_activity_ts"] = now
-        if current_bytes > info["last_bytes"]:
-            info["last_bytes"] = current_bytes
-            info["last_activity_ts"] = now
-            info["status"] = "active"
-        else:
-            if now - info["last_activity_ts"] > INACTIVE_TIMEOUT:
-                if status == "active":
-                    info["status"] = "cancelled"
-                    info["end_ts"] = now
-        if info.get("status") in ("cancelled", "error", "finished", "inactive"):
-            last_ts = info.get("end_ts", info.get("last_activity_ts", now))
-            if now - last_ts > PRUNE_SECONDS:
-                try:
-                    RECENT_STREAMS.appendleft(ACTIVE_STREAMS.pop(sid))
-                except KeyError:
-                    pass
-
     active = [
         {
             "stream_id": sid,
@@ -721,6 +724,7 @@ async def get_stream_stats():
             "avg_mbps": round(info.get("avg_mbps", 0.0), 3),
             "peak_mbps": round(info.get("peak_mbps", 0.0), 3),
             "start_ts": info.get("start_ts"),
+            "speed_sampled_at": (info.get("end_ts") or info.get("last_ts")) if info.get("total_bytes") else None,
         }
         for sid, info in ACTIVE_STREAMS.items()
     ]
@@ -747,16 +751,25 @@ async def get_stream_stats():
         "recent_streams": recent,
         "client_dc_map": client_dc_map,
         "work_loads": work_loads,
-    })
+    }, headers={"Cache-Control": "no-store"})
 
 
 #----- Detailed telemetry for a single stream id
-@router.get("/stream/stats/{stream_id}")
+@router.get("/stream/stats/{stream_id}", dependencies=[Depends(require_auth)])
 async def get_stream_detail(stream_id: str):
     info = ACTIVE_STREAMS.get(stream_id)
-    if info:
-        return JSONResponse(make_json_safe(info))
-    for rec in RECENT_STREAMS:
-        if rec.get("stream_id") == stream_id:
-            return JSONResponse(make_json_safe(rec))
-    raise HTTPException(status_code=404, detail="Stream not found")
+    if info is None:
+        info = next((rec for rec in RECENT_STREAMS if rec.get("stream_id") == stream_id), None)
+    if info is None:
+        raise HTTPException(status_code=404, detail="Stream not found")
+    fields = (
+        "stream_id", "msg_id", "chat_id", "dc_id", "client_index", "status",
+        "start_ts", "last_ts", "end_ts", "duration", "total_bytes", "avg_mbps",
+        "instant_mbps", "peak_mbps", "recent_measurements", "part_count",
+        "prefetch", "parallelism", "chunk_size",
+    )
+    meta_fields = ("title", "file_name", "user_name", "split_parts", "zip_parts", "global_search", "source")
+    detail = {key: info[key] for key in fields if key in info}
+    meta = info.get("meta", {})
+    detail["meta"] = {key: meta[key] for key in meta_fields if key in meta}
+    return JSONResponse(make_json_safe(detail), headers={"Cache-Control": "no-store"})
