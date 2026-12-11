@@ -992,6 +992,8 @@ Save. Your bots must be in your channels, as they already are. The Worker loads 
 from the app, so you don't enter them twice. Usage per token is reported back every 30 seconds,
 so daily and monthly limits keep working.
 
+When updating a self-hosted streaming Worker that uses `/api/cf/usage/v2`, deploy this backend first. The endpoint acknowledges quota batches after recording their per-token sequence and charges. The legacy route remains available for existing Workers.
+
 ## 🤖 Users' own bots & per-user Cloudflare
 
 A user can stream through **their own bots** instead of yours. Telegram's limits then fall on their

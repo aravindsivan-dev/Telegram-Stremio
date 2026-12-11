@@ -2457,7 +2457,7 @@ class Database:
         except (TypeError, ValueError):
             return False
 
-    async def update_token_usage(self, token: str, bytes_delta: int):
+    async def update_token_usage(self, token: str, bytes_delta: int, *, source: str | None = None, sequence: int = 0):
         def bucket_update(bucket, period_key, date_format):
             current_period = {"$dateToString": {"date": "$$NOW", "format": date_format, "timezone": "UTC"}}
             previous_bytes = {"$ifNull": [f"$usage.{bucket}.bytes", 0]}
@@ -2467,15 +2467,20 @@ class Database:
                 "bytes": {"$add": [{"$cond": [same_period, previous_bytes, 0]}, bytes_delta]},
             }
 
-        # Roll over and increment in a single update so concurrent reports cannot reset each other.
-        await self.dbs["tracking"]["api_tokens"].update_one(
-            {"token": token},
-            [{"$set": {
-                "usage.total_bytes": {"$add": [{"$ifNull": ["$usage.total_bytes", 0]}, bytes_delta]},
-                "usage.daily": bucket_update("daily", "date", "%Y-%m-%d"),
-                "usage.monthly": bucket_update("monthly", "month", "%Y-%m"),
-            }}],
-        )
+        query = {"token": token}
+        updates = {
+            "usage.total_bytes": {"$add": [{"$ifNull": ["$usage.total_bytes", 0]}, bytes_delta]},
+            "usage.daily": bucket_update("daily", "date", "%Y-%m-%d"),
+            "usage.monthly": bucket_update("monthly", "month", "%Y-%m"),
+        }
+        if source is not None:
+            # The Worker sends one outstanding batch per source. Record its
+            # sequence in the same document update as the quota increments.
+            receipt = f"cf_usage_sequence.{source}"
+            query["$expr"] = {"$lt": [{"$ifNull": [f"${receipt}", 0]}, sequence]}
+            updates[receipt] = sequence
+
+        await self.dbs["tracking"]["api_tokens"].update_one(query, [{"$set": updates}])
 
     async def update_api_token_limits(self, token: str, daily_limit_gb: float, monthly_limit_gb: float) -> bool:
         result = await self.dbs["tracking"]["api_tokens"].update_one(
