@@ -39,3 +39,56 @@ class UsageLimitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_current_daily_limit_takes_precedence(self):
         self.assertEqual(await self.limit_for("2026-01-01", "2026-01"), "daily")
+
+
+class CloudflareUsageBatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_write_retries_only_unrecorded_charges(self):
+        from fastapi import HTTPException, Response
+        from Backend.fastapi.routes import cf_routes
+
+        source = "a" * 32
+        body = ('{"source":"' + source + '","sequence":1,"usage":{"a":7,"b":11}}').encode()
+        totals = {"a": 0, "b": 0}
+        receipts = {}
+        fail_b = True
+
+        async def apply(token, delta, *, source, sequence):
+            nonlocal fail_b
+            if token == "b" and fail_b:
+                fail_b = False
+                raise RuntimeError("simulated database failure")
+            key = (token, source)
+            if receipts.get(key, 0) < sequence:
+                totals[token] += delta
+                receipts[key] = sequence
+
+        with (
+            patch.object(cf_routes, "_verified_body", new=AsyncMock(return_value=(body, None))),
+            patch.object(db, "update_token_usage", new=AsyncMock(side_effect=apply)),
+        ):
+            response = Response()
+            with self.assertRaises(HTTPException) as raised:
+                await cf_routes.cf_usage_v2(None, response)
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertNotIn("x-cf-usage-ack", response.headers)
+            self.assertEqual(totals, {"a": 7, "b": 0})
+            for _ in range(2):
+                response = Response()
+                self.assertEqual(await cf_routes.cf_usage_v2(None, response), {"ok": True})
+                self.assertEqual(response.headers["x-cf-usage-ack"], source + ":1")
+            self.assertEqual(totals, {"a": 7, "b": 11})
+
+    async def test_sequence_receipt_and_quota_are_one_mongo_update(self):
+        source = "b" * 32
+        collection = AsyncMock()
+        with patch.object(db, "dbs", {"tracking": {"api_tokens": collection}}):
+            await db.update_token_usage("fixture", 12, source=source, sequence=4)
+        collection.update_one.assert_awaited_once()
+        query, pipeline = collection.update_one.await_args.args
+        receipt = "cf_usage_sequence." + source
+        self.assertEqual(query, {"token": "fixture", "$expr": {"$lt": [{"$ifNull": ["$" + receipt, 0]}, 4]}})
+        updates = pipeline[0]["$set"]
+        self.assertEqual(updates[receipt], 4)
+        self.assertEqual(updates["usage.total_bytes"]["$add"][-1], 12)
+        self.assertIn("usage.daily", updates)
+        self.assertIn("usage.monthly", updates)
