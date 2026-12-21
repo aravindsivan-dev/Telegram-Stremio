@@ -7,10 +7,6 @@
 </p>
 
 <p align="center">
-  <a href="https://donate.weebzonex.workers.dev"><img src="https://img.shields.io/badge/❤️%20Donate-Support%20the%20developer-e11d48" alt="Donate" /></a>
-</p>
-
-<p align="center">
   <img src="https://img.shields.io/badge/UV%20Package%20Manager-2B7A77?logo=uv&logoColor=white" alt="UV Package Manager" />
   <img src="https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white" alt="Python" />
   <img src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white" alt="FastAPI" />
@@ -59,7 +55,6 @@
   * [☁️ Cloudflare streaming (optional)](#️-cloudflare-streaming-optional)
   * [🤖 Users' own bots & per-user Cloudflare](#-users-own-bots--per-user-cloudflare)
 * [📺 Watch in Nuvio / Stremio](#-watch-in-nuvio--stremio)
-* [🏅 Contributors](#-contributors)
 
 ---
 
@@ -1051,46 +1046,3 @@ Your server is a standard **Stremio-style addon**, so it works in any compatible
 
 > 💡 Prefer **Stremio**? It works too — just install the same manifest URL.
 
----
-
-## ❤️ Support the project
-
-If Telegram-Stremio is useful to you, you can support its development here:
-**[donate.weebzonex.workers.dev](https://donate.weebzonex.workers.dev)**
-
----
-
-## 🏅 Contributors
-
-Everyone who has contributed code, updated automatically:
-
-<a href="https://github.com/weebzone/Telegram-Stremio/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=weebzone/Telegram-Stremio" alt="Contributors" />
-</a>
-
-
-<div align="center">
-
-<a href="https://github.com/weebzone"><img src="https://avatars.githubusercontent.com/u/113664541?s=192" width="96" alt="Karan" /></a>
-
-**[Karan](https://github.com/weebzone)**<br />
-<sub>Author &amp; maintainer</sub>
-
-<br />
-
-<table>
-  <tr>
-    <td align="center" width="170">
-      <a href="https://github.com/Stremio"><img src="https://avatars.githubusercontent.com/u/13152917?s=128" width="64" alt="Stremio" /><br /><b>Stremio</b></a><br />
-      <sub>Addon SDK</sub>
-    </td>
-    <td align="center" width="170">
-      <a href="https://github.com/openai"><img src="https://avatars.githubusercontent.com/u/14957082?s=128" width="64" alt="ChatGPT" /><br /><b>ChatGPT</b></a><br />
-      <sub>Refactoring</sub>
-    </td>
-  </tr>
-</table>
-
-<sub>Want to help? Open an issue or a pull request.</sub>
-
-</div>
