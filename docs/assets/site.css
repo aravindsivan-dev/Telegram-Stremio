@@ -295,14 +295,6 @@ footer a { text-decoration: none; } footer a:hover { color: var(--fg); }
 .deploy p { color: var(--muted); font-size: 15px; }
 .deploy .tag { margin-left: auto; font: 600 11px var(--body); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
 .deploy .more { margin-top: auto; padding-top: 6px; font-weight: 600; font-size: 14px; color: var(--accent); }
-.people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr)); gap: 12px; margin-top: 36px; }
-.person { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: var(--r-sm); background: var(--surface); border: 1px solid var(--line); text-decoration: none; min-width: 0; transition: border-color .2s, transform .2s; }
-.person:hover { border-color: var(--accent); transform: translateY(-2px); }
-.person img { width: 44px; height: 44px; border-radius: 50%; flex: none; background: var(--surface-2); }
-.person b { display: block; font: 600 15px var(--display); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.person small { color: var(--muted); font-size: 13px; }
-.person.skel { height: 70px; background: linear-gradient(90deg, var(--surface) 25%, var(--surface-2) 37%, var(--surface) 63%); background-size: 400% 100%; animation: sk 1.4s ease infinite; }
-@keyframes sk { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 .tbl { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 15px; }
 .tbl th, .tbl td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .tbl th { font: 600 12px var(--body); letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }

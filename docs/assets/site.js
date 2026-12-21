@@ -118,22 +118,7 @@
     try { sessionStorage.setItem(key, JSON.stringify({ at: Date.now(), data })); } catch {}
     return data;
   }
-  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const short = (n) => (n >= 10000 ? `${(n / 1000).toFixed(1)}K` : Number(n).toLocaleString("en"));
-
-  const people = document.getElementById("people");
-  cached("contributors", `https://api.github.com/repos/${REPO}/contributors?per_page=100`, 3600000).then((list) => {
-    const humans = list.filter((c) => c.type !== "Bot");
-    document.querySelectorAll("[data-stat='contributors']").forEach((el) => { el.textContent = humans.length; });
-    if (!people) return;
-    people.innerHTML = humans.map((c) => `
-      <a class="person" href="${esc(c.html_url)}" target="_blank" rel="noopener">
-        <img src="${esc(c.avatar_url)}&s=88" alt="" loading="lazy" width="44" height="44">
-        <span style="min-width:0"><b>${esc(c.login)}</b><small>${c.contributions} commit${c.contributions === 1 ? "" : "s"}</small></span>
-      </a>`).join("");
-  }).catch(() => {
-    if (people) people.innerHTML = `<p class="lede">GitHub could not be reached. <a href="https://github.com/${REPO}/graphs/contributors">See everyone on GitHub</a>.</p>`;
-  });
 
   cached("repo", `https://api.github.com/repos/${REPO}`, 3600000).then((r) => {
     document.querySelectorAll("[data-stat='stars']").forEach((el) => { el.textContent = short(r.stargazers_count); });
